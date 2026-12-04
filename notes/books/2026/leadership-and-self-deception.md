@@ -1,4 +1,4 @@
-I really liked this book. It is simple but hit close to home. A few summarizing quotes:
+I really liked this book. It is simple but hits close to home. A few summarizing quotes:
 
 > When I say self-deception is a disease, a sickness that targets our perception, what I mean is that it infects us with an inward mindset, a self-focused and distorted way of seeing ourselves and others. Instead of seeing other people as people like we are, with hopes and needs and objectives, we instead see them as obstacles or opportunities, or we don’t really see them at all. The people and situations we encounter matter only to the degree that they impact us.
 
