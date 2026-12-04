@@ -1,0 +1,9 @@
+I really liked this book. It is simple but hit close to home. A few summarizing quotes:
+
+> When I say self-deception is a disease, a sickness that targets our perception, what I mean is that it infects us with an inward mindset, a self-focused and distorted way of seeing ourselves and others. Instead of seeing other people as people like we are, with hopes and needs and objectives, we instead see them as obstacles or opportunities, or we don’t really see them at all. The people and situations we encounter matter only to the degree that they impact us.
+
+> If we think of self-deception as a disease, then self-betrayal is the germ that causes it. It is the root cause of our distorted perceptions. And unfortunately, it’s extraordinarily common. We betray ourselves anytime we fail to act on or honor the helpful senses we have toward other people.
+
+> When I have distorted views of myself, they will infect every interaction. They may be better-than self-images I want to validate or defend or worse-than self-images that I want to hide away for fear of getting found out. But either way, I’m not seeing myself clearly in relationship to others. I’m focused more on appearance than reality. I’m inward. And that sort of chronic self-deception is at the heart of most relationship challenges, not to mention most leadership failures.
+
+> It’s not that we enjoy problems, and it’s also not to say that we are responsible for the poor behavior of others. But when we’re self-deceived, justification becomes our highest priority. And often, whatever we are complaining about is the very thing that justifies us, so we turn a blind eye to our own contributions and fixate soley on the mistreatment we receive from others, reinforcing a belief that in many circumstances is a lie: the belief that the other person we’re in conflict with is entirely worthy of blame and we are completely in the right.
