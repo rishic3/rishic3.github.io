@@ -375,10 +375,17 @@ img {
 }
 
 .writing-section-title {
-    margin-bottom: 0.75rem;
+    margin-bottom: 0.125rem;
     font-size: 1.25rem;
     font-weight: 500;
     letter-spacing: 0;
+}
+
+.writing-section-subtitle {
+    margin-bottom: 0.75rem;
+    font-size: 0.875rem;
+    color: var(--text-secondary);
+    font-weight: 400;
 }
 
 .post-list-empty {
