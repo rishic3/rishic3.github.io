@@ -195,7 +195,7 @@ retry:
 
 Basically, this is a loop that does a page table lookup for each page (`follow_page_mask`), and if it has no entry, tells the MMU to fault it in (`faultin_page`), and then looks it up again.
 
-But why are we doing this? The memory from `malloc` or `mmap` is backed lazily due to [demand paging](https://en.wikipedia.org/wiki/Demand_paging). Lazy backing is generally good for efficiency, but pinned memory — by definition — needs to be *physically pinned to a page frame*, so we must back it eagerly.
+But why are we doing this? Typically, the memory from `malloc` or `mmap` is backed lazily via [demand paging](https://en.wikipedia.org/wiki/Demand_paging) — the OS only brings pages into memory when a process accesses them. Lazy backing is generally good for efficiency, but pinned memory — by definition — needs to be *physically pinned to a page frame*, so we must back it immediately.
 
 ![cudaHostAlloc: a crude timeline.](images/cudahostalloc-page-faults.png)
 {caption: A crude timeline of cudaHostAlloc.}
@@ -281,16 +281,16 @@ At this point, however, there is a subtlety with the code above that will cause 
 
 What's going on here? Why do huge pages + more threads cause slowdowns?
 
-Here's the four sentence spoiler:
+This requires some explanation, but here is a four sentence spoiler:
 
 - Spinning up a thread stack and faulting a page contend on the same kernel lock.
 - As a result, the main thread has to wait for in-flight page faults to finish before making a new thread, creating a bubble.
 - Huge pages make this bubble worse, because in-flight page faults are ~500x longer.
 - Linux's optimistic lock stealing makes the bubble *even* worse, because a thread can steal ahead and starve the main thread.
 
-#### The MMAP Lock
+#### Problem 1: The MMAP Lock
 
-The Linux kernel has a per-process reader-writer lock called the `mmap_lock`[^mmap-lock]. This protects access to the process's `mm_struct`, the memory descriptor that contains all the information about the address space of the process. In particular:
+The Linux kernel has a per-process reader-writer lock called the `mmap_lock`. This protects access to the process's `mm_struct`, the memory descriptor that contains all the information about the address space of the process. In particular:
 
 - Page faults acquire the `mmap_lock` in *read* mode. Readers can run concurrently, and the lock ensures they can safely look up virtual memory addresses.
 - Mapping changes like `mmap` acquire the `mmap_lock` in *write* mode. Writing is exclusive, and `mmap`, for instance, mutates the virtual memory address tree.
@@ -301,9 +301,9 @@ But critically, **there is an implicit `mmap` when each thread is created**. In 
 
 ![The pre-touch loop bubble caused by the mmap_lock.](images/mmap-lock-bubble-ungated.png)
 
-This gives us the staircase above, where the main thread is waiting to spin up thread n+1 while thread n finishes its page fault. This is not a big deal when a page fault is ~1 μs, but with huge pages, it is 500x worse.
+This gives us the staircase above, where the main thread is waiting to spin up thread n+1 while thread n finishes its page fault. This is not a big deal when a page fault is ~1 μs, but with huge pages, it is 500x worse.[^mmap-lock]
 
-#### Optimistic Lock Stealing
+#### Problem 2: Optimistic Lock Stealing
 
 The diagram above is actually an idealized case — the main thread swoops in and launches a new thread in between page faults. The reality is worse because of **lock stealing**.
 
@@ -311,11 +311,11 @@ When a writer (main thread) arrives while readers are holding the lock, it goes 
 
 However, waking a sleeping thread takes time to switch it back onto the CPU. Normally, forcing all other threads to sit idle during this wakeup would waste throughput. So the very smart Linux developers added [**optimistic lock stealing for readers**](https://elixir.bootlin.com/linux/v6.1.175/source/kernel/locking/rwsem.c#L1020-L1039). When the active reader count drops to zero (the lock is free), an already-running thread can grab the lock immediately instead of waiting for the sleeping main thread to wake up.
 
-In our case, the last worker to finish a fault is already running on a CPU, and can easily beat the main thread to the lock and steal it back. Worse still, since the main thread is at the front of the wait queue, all the other reader threads are stuck sleeping behind main; the parallelism collapses to a single thread, stealing the lock over and over.
+In our case, the last worker to finish a fault is already running on a CPU, and easily beats the main thread to the lock and steals it back. Worse still, since the main thread is at the front of the wait queue, all the other reader threads are stuck sleeping behind main; the parallelism collapses to a single thread, stealing the lock over and over.
 
-Fortunately, although lock stealing is great for throughput, the very smart Linux developers also added a fairness mechanism, called a "handoff protocol". Linux gives the sleeping writer a [timeout](https://elixir.bootlin.com/linux/v6.1.175/source/kernel/locking/rwsem.c#L357-L362) (set to ~4 ms). Once the main thread has waited that long without getting the lock, it flips a [handoff flag](https://elixir.bootlin.com/linux/v6.1.175/source/kernel/locking/rwsem.c#L644) that disables lock stealing. The eager worker can't steal the lock any more, and the main thread can finally take the lock and spawn the next thread.
+Fortunately, although lock stealing is great for throughput, the very smart Linux developers also added a fairness mechanism, called a "handoff protocol". Linux gives the sleeping writer a [timeout](https://elixir.bootlin.com/linux/v6.1.175/source/kernel/locking/rwsem.c#L357-L362) (set to ~4 ms). Once the main thread has waited that long without getting the lock, it flips a [handoff flag](https://elixir.bootlin.com/linux/v6.1.175/source/kernel/locking/rwsem.c#L644) that disables lock stealing. The lock-holding worker can't steal the lock any more, and the main thread can finally take the lock and spawn the next thread.
 
-So the real bubble looks like this. The reader thread keeps stealing the lock and faulting pages until the handoff point, after which point the main thread can launch the next thread, and the cycle repeats:
+So the real bubble looks like this. The reader thread keeps stealing the lock and faulting pages until the handoff point, after which the main thread can launch the next thread, and the cycle repeats:
 
 ![The pre-touch loop bubble with reader lock stealing.](images/mmap-lock-bubble-stealing.png)
 
@@ -361,22 +361,22 @@ This is reflected if we rerun our benchmarks:
 ![Initialization time as a function of threads, with the bubble fixed.](images/huge-page-ungated-vs-gated.png)
 {caption: Parallel initialization time as a function of threads, for 16 GB of pinned memory, before and after the fix.}
 
-We eliminated the regression at higher huge-page thread counts, and now we have a flat line. Well, is the flat line at ~1.55s "correct" for 16GB of pinned memory?
+We eliminated the regression at higher huge-page thread counts, and now we have a flat line. Is the flat line at ~1.55s "correct" for 16GB of pinned memory?
 
 This number actually checks out with some more napkin math:
 
 - From [benchmarks](https://github.com/NVIDIA/cudf/pull/23457#discussion_r3716116898), `cudaHostRegister` takes around ~0.30s, leaving 1.25s for the page-faulting phase.
 - Zeroing 16GB of RAM is bandwidth bound: `16GB / 1.25 s = 12.8 GB/s`. This is tapping out the peak write memory bandwidth of the vCPU slice of the g6.4xlarge that we are running on.
 
-Huge pages hit the peak bandwidth much earlier than using base pages, but both converge to the exact same ~1.55s floor at 16 threads.
+Huge pages hit the peak bandwidth much earlier than using base pages, but both converge to the same ~1.55s floor at 16 threads.
 
 ### Results
 
-Putting the two optimizations together, with care to avoid `mmap_lock` contention, we achieve some pretty significant speedups, quickly capping out at peak memory bandwidth:
+Putting the two optimizations together, with care to avoid `mmap_lock` contention, we achieve some pretty significant speedups, capping out at peak memory bandwidth:
 
 ![Overall pinned memory initialization performance improvements.](images/pinned-pool-results.png)
 
-Closing thought: is the CUDA driver "wrong" to forgo these performance improvements? Probably not — most people do not want CUDA APIs to implicitly spawn a thread pool behind the scenes, especially given the subtleties (e.g. NUMA). But if you have a thread pool on hand, this pattern of pulling code out of the CUDA driver and into application code for more concurrency control can be a good idea for performance.
+Closing thought: is the CUDA driver "wrong" to forgo these performance improvements? Probably not — most people do not want CUDA APIs to implicitly spawn a thread pool behind the scenes, especially given the subtleties (e.g. NUMA). But if you have a thread pool on hand, this pattern of pulling code out of the CUDA driver and into your application for more concurrency control can be a good idea for performance.
 
 [^pinned-vs-page-locked]: There is a related notion called 'page-locked' (see [mlock](https://man7.org/linux/man-pages/man2/mlock.2.html)), where the OS guarantees that the page is resident in a page frame, but can still move the page around. If your page is page-locked but not pinned, you might still pay for a '[soft page fault](https://lwn.net/Articles/600502/)', where a page that was migrated elsewhere in memory must be found and remembered. Pinning is a stronger notion where the page is actually fixed in place. The [CUDA docs](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/understanding-memory.html#page-locked-host-memory) use 'page-locked' and 'pinned' interchangeably; for our purposes, they really mean 'pinned'.
 
