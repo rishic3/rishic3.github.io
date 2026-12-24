@@ -6,7 +6,7 @@
 
         const btn = document.createElement('button');
         btn.className = 'back-to-top';
-        btn.innerHTML = '↑';
+        btn.innerHTML = '<span class="back-to-top-arrow" aria-hidden="true">↑</span><span class="back-to-top-label">Top</span>';
         btn.setAttribute('aria-label', 'Back to top');
         btn.addEventListener('click', () => {
             if (window.Blog?.smoothScrollTo) window.Blog.smoothScrollTo(0);

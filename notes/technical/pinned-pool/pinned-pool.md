@@ -6,38 +6,30 @@ tags: ["operating-systems", "gpus"]
 description: "Why pinned memory matters for GPUs and how to optimize allocation time."
 ---
 
-This writeup was motivated by [cudf#23457](https://github.com/rapidsai/cudf/pull/23457), an optimization I made for pinned memory initialization times in [cuDF](https://docs.rapids.ai/api/cudf/stable/). In the process, I had the anomalous experience of legitimately needing to read Linux kernel source, which naturally led to some fun and abstruse learnings.
+This writeup was motivated by [cudf#23457](https://github.com/rapidsai/cudf/pull/23457), an optimization of pinned memory initialization times in [cuDF](https://docs.rapids.ai/api/cudf/stable/). I had some fun learning about the Linux kernel.
 
-# 1) Pinned Memory: Who Cares?
+---
 
-## Memory Basics
+## Pinned Memory: Who Cares
 
-From a program's point of view, memory looks like a continuous sequence of addresses. We request an arbitrary chunk of memory with `malloc(n)`, and the allocator gives us a buffer of `n` continuous memory addresses, each pointing to a byte.
+From a program's point of view, memory looks like a continuous sequence of addresses. You request an arbitrary chunk of memory with `malloc(n)`, and the allocator gives you a buffer of `n` continuous memory addresses, each pointing to a byte.
 
 ```cpp
 unsigned char *p = malloc(5);
-for (int i = 0; i < 5; ++i) printf((void *)(p))
+for (int i = 0; i < n; ++i) printf("%p ", (void *)(p+i));
 // 0x1011fdba0 0x1011fdba1 0x1011fdba2 0x1011fdba3 0x1011fdba4
 ```
 
-As one learns in an operating systems course, these are just *virtual addresses*, and their continuity is an illusion created by the OS. Beneath this virtual address space, the operating system considers memory as a sequence of fixed-size chunks called *pages*. These virtual pages are mapped to *physical page frames* somewhere in RAM, which hold the actual bytes.
+These are just *virtual addresses*, and their continuity is an illusion created by the OS. Beneath this virtual address space, the operating system considers memory as a sequence of fixed-size chunks called *pages*. These virtual pages are mapped to *physical page frames* somewhere in RAM, which hold the actual bytes.
 
 ![Memory virtualization via paging.](images/paging-page-tables.png)
 {caption: Virtual pages are mapped to physical page frames via page tables. ([Source](https://os.phil-opp.com/paging-introduction/)).}
 
-This layer of indirection enables the OS to swap or migrate pages as it sees fit, without disrupting the continuity of our virtual address space.
-
-**Pinned memory** refers to pages that are **physically fixed to a page frame in RAM**[^pinned-vs-page-locked]. In other words, pinned pages will never be swapped or migrated.
-
-Pinned memory is *critical* for high performance GPU applications.
-
-## Dissecting DMA
+This layer of indirection enables the OS to swap pages to disk to save space, or migrate pages to other processors for better locality, without disrupting the continuity of our virtual address space. **Pinned memory** refers to pages that are **physically fixed to a page frame in RAM**[^pinned-vs-page-locked]. In other words, pinned pages will never be swapped or migrated.
 
 > So why does pinned memory matter for GPUs?
 
-Invariably, working with GPUs requires transferring data between the CPU and GPU.
-
-Every framework has its own transfer APIs (`x.to(device)` in PyTorch, `jax.device_put(x, device)` in JAX). These generally all boil down to some form of [`cudaMemcpy`](https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__MEMORY.html#group__cudart__memory_1gac263dbe6574220cc776b45438fc351e8). For instance:
+Invariably, working with GPUs requires transferring data between the CPU and GPU. This generally boils down to some form of [`cudaMemcpy`](https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__MEMORY.html#group__cudart__memory_1gac263dbe6574220cc776b45438fc351e8). For instance:
 
 ```cpp
 // Reserve and set some host memory.
@@ -55,7 +47,7 @@ cudaMemcpy(h_arr, d_arr, bytes, cudaMemcpyDeviceToHost);  // device -> host
 
 This calls into the GPU's [DMA (Direct Memory Access) engine](https://en.wikipedia.org/wiki/Direct_memory_access), which initiates the copy over PCIe. As its name implies, the DMA engine needs *direct* access to physical host memory — it doesn't go through the host virtual memory system[^iommu].
 
-Thus, the DMA engine takes a range of *physical bytes* on the host. You can imagine the problems if the host-resident bytes were in *pageable memory*, rather than pinned memory. What if we did:
+Thus, the DMA engine takes a range of *physical bytes* on the host. You can imagine the problems if the host-resident bytes were in *pageable memory*, rather than pinned memory. For instance:
 
 ```cpp
 cudaMemcpy(d_arr, h_arr, bytes, cudaMemcpyHostToDevice);
@@ -63,28 +55,24 @@ cudaMemcpy(d_arr, h_arr, bytes, cudaMemcpyHostToDevice);
   DMA_COPY(dst_address=0x5678, src_address=0x1234, bytes=1000);
 ```
 
-...and just after the DMA initiates the copy, the OS decides to move the page that holds `0x1234`? We'd end up reading garbage, or worse, corrupting memory.
+What if just after the DMA initiates the copy, the OS decided to move the page that holds `0x1234`? You'd end up reading garbage, or worse, corrupting memory.
 
-To prevent these calamities, the host buffer *must be pinned* before a copy in either direction. The CUDA driver — running on the host[^driver-thread] — will do this for us by creating temporary, pinned staging buffers every time you make a copy. What really happens is this:
+To prevent these calamities, the host buffer *must be pinned* before a copy in either direction. The CUDA driver — running on the host[^driver-thread] — will do this for you by creating temporary, pinned staging buffers every time you make a copy. What really happens is this:
 
-1. We call `cudaMemcpy` in the host &rarr; device direction.
+1. You call `cudaMemcpy` in the host &rarr; device direction.
 2. The CUDA driver obtains a pinned staging buffer on the host.
 3. The CUDA driver **copies your host buffer into the pinned staging buffer**.
 4. The CUDA driver queues a DMA copy from the pinned buffer to the device.
 5. The DMA engine performs the copy from pinned memory.
 
 ![cudaMemcpy from pageable memory, staged through a pinned buffer.](images/pageable-memcpy-staging.png)
-{caption: A host-to-device cudaMemcpy from pageable memory. Thanks Claude.}
+{caption: A host-to-device cudaMemcpy from pageable memory.}
 
-The device-to-host direction proceeds conversely, copying our device buffer into pinned memory.
-
-Bottom line, there is an extra copy between pageable and pinned memory happening under the hood with every `cudaMemcpy`, and the CUDA driver does it for us.
-
-## Pinning Manually
+The device-to-host direction proceeds conversely, copying your device buffer into pinned memory. In short, there is an extra copy between pageable and pinned memory happening under the hood with every `cudaMemcpy`, and the CUDA driver does it for you.
 
 > If the CUDA driver pins memory for me, why should I care?
 
-The first reason is that, armed with this knowledge, we can avoid the extra copy by making pinned host allocations. Instead of an ordinary `malloc`, we simply use [`cudaHostAlloc`](https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__MEMORY.html#group__CUDART__MEMORY_1gb65da58f444e7230d3322b6126bb4902):
+The first reason is that, armed with this knowledge, you can avoid the extra copy by making pinned host allocations. Instead of an ordinary `malloc`, you simply use [`cudaHostAlloc`](https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__MEMORY.html#group__cudart__memory_1gab65da58f444e7230d3322b6126bb4902):
 
 ```diff
 - int *h_arr = (int*)malloc(bytes);
@@ -94,7 +82,7 @@ The first reason is that, armed with this knowledge, we can avoid the extra copy
 
 `cudaHostAlloc` gives you host memory that is already pinned. `cudaMemcpy` no longer needs a temporary staging buffer.
 
-The second reason is **asynchrony**. Imagine we want to use `cudaMemcpyAsync`, hoping to overlap the copy with other CPU work. Knowing no better, we use a plain `malloc`:
+The second reason is **asynchrony**. Imagine you want to use `cudaMemcpyAsync`, hoping to overlap the copy with other CPU work. Knowing no better, you use a plain `malloc`:
 
 ```cpp
 // Reserve and set some (pageable!) host memory.
@@ -124,7 +112,7 @@ This code should:
 3. Queue a copy from device back to host.
    - While those complete, run `bar()` again on host.
 
-Asynchronous copies ought to return immediately, so that we can run `bar()` right away. But since we've naively used a pageable host buffer, our calling thread is burdened with staging it into pinned memory — thus, the copies are *not actually asynchronous*. The [CUDA docs](https://docs.nvidia.com/cuda/cuda-runtime-api/api-sync-behavior.html#api-sync-behavior) confess this:
+Asynchronous copies ought to return immediately, so that you can run `bar()` right away. But since you've naively used a pageable host buffer, the calling thread is burdened with staging it into pinned memory — thus, the copies are *not actually asynchronous*. The [CUDA docs](https://docs.nvidia.com/cuda/cuda-runtime-api/api-sync-behavior.html#api-sync-behavior) confess this:
 
 ::: indent
 The API provides memcpy/memset functions in both synchronous and asynchronous forms, the latter having an 'Async' suffix. This is a misnomer as each function may exhibit synchronous or asynchronous behavior depending on the arguments passed to the function.
@@ -150,7 +138,7 @@ This is a trace of the same code, swapping `malloc` for `cudaHostAlloc`:
 
 Both calls are now fully asynchronous, since no staging is needed. This sequence took 78ms, about 20% faster.
 
-# 2) Pinned Memory: Faster Initialization
+## Pinned Memory: How to Get It Faster
 
 > But how expensive is the pinned memory allocation itself?
 
@@ -161,7 +149,7 @@ Here is a zoomed out view of that second trace.
 
 Problem: `cudaHostAlloc` is slow. In this toy example with a 256MB buffer, it took 50ms.
 
-In the real world, we might use a much larger buffer, and suballocate from that for the whole program[^rmm-behavior]. Here's a sense of initialization times at larger scales[^pinned-benchmarks]:
+In real life, we might use a much larger buffer, and suballocate from that for the whole program[^rmm-behavior]. Here's a sense of initialization times at larger scales[^pinned-benchmarks]:
 
 Pool size | cudaHostAlloc Time
 -- | --
@@ -171,11 +159,7 @@ Pool size | cudaHostAlloc Time
 8 GiB | 3.9 s
 16 GiB | 7.9 s
 
-Ok, so a few seconds. Do we care?
-
-If the application is hours long, probably not. But for real-time apps, or apps with autoscaling (paying this for hundreds of processes), we might really start to care.
-
-## Inside cudaHostAlloc
+Ok, so a few seconds. Do we care? If the application is hours long, probably not. But for real-time apps, or apps with autoscaling (paying this for hundreds of processes), this might really start to matter.
 
 > So what is cudaHostAlloc actually doing?
 
@@ -211,12 +195,12 @@ retry:
 
 Basically, this is a loop that does a page table lookup for each page (`follow_page_mask`), and if it has no entry, tells the MMU to fault it in (`faultin_page`), and then looks it up again.
 
-But why are we doing this? The memory from `malloc` or `mmap` is backed lazily due to [demand paging](https://en.wikipedia.org/wiki/Demand_paging). Lazy backing is generally a good thing, but pinned memory — by definition — needs to be *physically pinned to a page frame*, so we back it eagerly.
+But why are we doing this? The memory from `malloc` or `mmap` is backed lazily due to [demand paging](https://en.wikipedia.org/wiki/Demand_paging). Lazy backing is generally good for efficiency, but pinned memory — by definition — needs to be *physically pinned to a page frame*, so we must back it eagerly.
 
 ![cudaHostAlloc: a crude timeline.](images/cudahostalloc-page-faults.png)
-{caption: A crude timeline of cudaHostAlloc. Thanks again, Claude.}
+{caption: A crude timeline of cudaHostAlloc.}
 
-Napkin math: let's put each page fault at 1 μs, give or take. At 16GB of pinned memory, i.e. 4 million 4KB pages, we're looking at:
+Let's put each page fault at 1 μs, give or take. At 16GB of pinned memory, i.e. 4 million 4KB pages, we're looking at:
 
 ```
 (1 microsecond) * (4 million pages) = 4 seconds
@@ -224,9 +208,9 @@ Napkin math: let's put each page fault at 1 μs, give or take. At 16GB of pinned
 
 That is a significant chunk of the initialization time.
 
-## Optimization 1: Parallel Page Faults
+### Optimization 1: Parallel Page Faults
 
-Fundamentally, there is no reason why we have to fault in the pages serially. We can pull the code being executed in `cudaHostAlloc` out of the driver/kernel and into user space. Then, we just parallelize the for-loop with threads:
+Fundamentally, there is no reason why we have to fault in the pages serially. We can pull the code being executed in `cudaHostAlloc` out of the driver/kernel and into user space. Then, we just parallelize the for-loop with threads[^numa]:
 
 ```cpp
 // MMAP the region.
@@ -270,21 +254,137 @@ Once the pages are faulted in, we can use [`cudaHostRegister`](https://docs.nvid
 cudaHostRegister(allocation, bytes, cudaHostRegisterDefault)
 ```
 
-## Optimization 2: Huge Pages
+### Optimization 2: Huge Pages
 
-## Problem 1: The MMAP Lock
+We can improve this further by using [huge pages](https://docs.kernel.org/admin-guide/mm/transhuge.html). Rather than asking for 4KB base pages, we request 2MB huge pages in the code above:
 
-## Problem 2: NUMA Locality
+```diff
+ // MMAP the region.
+ void* allocation =
+    mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++ madvise(allocation, bytes, MADV_HUGEPAGE);
+
+ // Get the number of system pages (usually 4KB each) in the allocation.
+ const std::size_t page_size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+```
+
+Not only are we parallelizing the page faults, we've also decreased the number of page faults by 500-fold. For 16GB of pinned memory, this only requires 8,000 page faults (down from 4 million).
+
+In the code, we can keep striding by the 4KB page size in the loop, since the first byte will fault in the entire huge page, and the other 511 writes along that page are just TLB hits. (Continuing to stride by 4KB also ensures the entire allocation is faulted in if it is not a clean multiple of 2MB.)
+
+### Fixing a Performance Bubble
+
+At this point, however, there is a subtlety with the code above that will cause some problems.
+
+![Initialization time as a function of threads.](images/huge-page-thread-regression.png)
+{caption: Parallel initialization time as a function of threads, for 16 GB of pinned memory.}
+
+What's going on here? Why do huge pages + more threads cause slowdowns?
+
+Here's the four sentence spoiler:
+
+- Spinning up a thread stack and faulting a page contend on the same kernel lock.
+- As a result, the main thread has to wait for in-flight page faults to finish before making a new thread, creating a bubble.
+- Huge pages make this bubble worse, because in-flight page faults are ~500x longer.
+- Linux's optimistic lock stealing makes the bubble *even* worse, because a thread can steal ahead and starve the main thread.
+
+#### The MMAP Lock
+
+The Linux kernel has a per-process reader-writer lock called the `mmap_lock`[^mmap-lock]. This protects access to the process's `mm_struct`, the memory descriptor that contains all the information about the address space of the process. In particular:
+
+- Page faults acquire the `mmap_lock` in *read* mode. Readers can run concurrently, and the lock ensures they can safely look up virtual memory addresses.
+- Mapping changes like `mmap` acquire the `mmap_lock` in *write* mode. Writing is exclusive, and `mmap`, for instance, mutates the virtual memory address tree.
+
+At a glance, our code *looks* fine — we do one `mmap` at the beginning, and then we spin off threads in a loop, each one faulting in its pages. Those faults can happen in parallel, since they share the `mmap_lock` in read mode.
+
+But critically, **there is an implicit `mmap` when each thread is created**. In particular, `workers.emplace_back(...)` is invoking `pthread_create()`, which must [allocate](https://elixir.bootlin.com/glibc/2.17/source/nptl/pthread_create.c#L460) a new thread stack [with `mmap`](https://elixir.bootlin.com/glibc/2.17/source/nptl/allocatestack.c#L344-L495)! Since each thread starts faulting in its pages *as soon as it is launched*, the main thread must wait for that fault to finish before it can take the `mmap_lock` (exclusively) and launch the next thread:
+
+![The pre-touch loop bubble caused by the mmap_lock.](images/mmap-lock-bubble-ungated.png)
+
+This gives us the staircase above, where the main thread is waiting to spin up thread n+1 while thread n finishes its page fault. This is not a big deal when a page fault is ~1 μs, but with huge pages, it is 500x worse.
+
+#### Optimistic Lock Stealing
+
+The diagram above is actually an idealized case — the main thread swoops in and launches a new thread in between page faults. The reality is worse because of **lock stealing**.
+
+When a writer (main thread) arrives while readers are holding the lock, it goes to sleep in a wait queue. Any *additional* readers arriving while the lock is held get queued behind it. Eventually, the active readers finish, and the last one wakes up the main thread.
+
+However, waking a sleeping thread takes time to switch it back onto the CPU. Normally, forcing all other threads to sit idle during this wakeup would waste throughput. So the very smart Linux developers added [**optimistic lock stealing for readers**](https://elixir.bootlin.com/linux/v6.1.175/source/kernel/locking/rwsem.c#L1020-L1039). When the active reader count drops to zero (the lock is free), an already-running thread can grab the lock immediately instead of waiting for the sleeping main thread to wake up.
+
+In our case, the last worker to finish a fault is already running on a CPU, and can easily beat the main thread to the lock and steal it back. Worse still, since the main thread is at the front of the wait queue, all the other reader threads are stuck sleeping behind main; the parallelism collapses to a single thread, stealing the lock over and over.
+
+Fortunately, although lock stealing is great for throughput, the very smart Linux developers also added a fairness mechanism, called a "handoff protocol". Linux gives the sleeping writer a [timeout](https://elixir.bootlin.com/linux/v6.1.175/source/kernel/locking/rwsem.c#L357-L362) (set to ~4 ms). Once the main thread has waited that long without getting the lock, it flips a [handoff flag](https://elixir.bootlin.com/linux/v6.1.175/source/kernel/locking/rwsem.c#L644) that disables lock stealing. The eager worker can't steal the lock any more, and the main thread can finally take the lock and spawn the next thread.
+
+So the real bubble looks like this. The reader thread keeps stealing the lock and faulting pages until the handoff point, after which point the main thread can launch the next thread, and the cycle repeats:
+
+![The pre-touch loop bubble with reader lock stealing.](images/mmap-lock-bubble-stealing.png)
+
+#### Adding a Gate
+
+The fix for this is quite simple. All we do is ensure the main thread has launched all threads before starting the pre-touch loop, using a condition variable:
+
+```diff
+  std::vector<std::thread> workers;
+  workers.reserve(thread_count);
++ std::atomic<bool> start_workers{false};
+
+  for (std::size_t i = 0; i < thread_count; ++i) {
+     // Assign each thread a roughly equal set of pages.
+     auto const pages_for_worker =
+        page_count / thread_count + (i < page_count % thread_count ? 1 : 0);
+     auto const first_page = next_page;
+     next_page += pages_for_worker;
+-    workers.emplace_back([base, first_page, pages_for_worker, page_size]() {
++    workers.emplace_back([base, first_page, pages_for_worker, page_size, &start_workers]() {
++       // Wait until all threads are spawned so stack mmap doesn't contend with faults.
++       start_workers.wait(false);
+        // Each thread simply writes one byte into each of its pages.
+        for (std::size_t page = 0; page < pages_for_worker; ++page) {
+           base[(first_page + page) * page_size] = 0;
+        }
+     });
+  }
+
++ start_workers.store(true);
++ start_workers.notify_all();
+  for (auto& worker : workers) {
+     worker.join();
+  }
+```
+
+...and logically, we've removed the bubble:
+
+![The pre-touch loop with a start gate.](images/mmap-lock-bubble-gated.png)
+
+This is reflected if we rerun our benchmarks:
+
+![Initialization time as a function of threads, with the bubble fixed.](images/huge-page-ungated-vs-gated.png)
+{caption: Parallel initialization time as a function of threads, for 16 GB of pinned memory, before and after the fix.}
+
+We eliminated the regression at higher huge-page thread counts, and now we have a flat line. Well, is the flat line at ~1.55s "correct" for 16GB of pinned memory?
+
+This number actually checks out with some more napkin math:
+
+- From [benchmarks](https://github.com/NVIDIA/cudf/pull/23457#discussion_r3716116898), `cudaHostRegister` takes around ~0.30s, leaving 1.25s for the page-faulting phase.
+- Zeroing 16GB of RAM is bandwidth bound: `16GB / 1.25 s = 12.8 GB/s`. This is tapping out the peak write memory bandwidth of the vCPU slice of the g6.4xlarge that we are running on.
+
+Huge pages hit the peak bandwidth much earlier than using base pages, but both converge to the exact same ~1.55s floor at 16 threads.
+
+### Results
+
+Putting the two optimizations together, with care to avoid `mmap_lock` contention, we achieve some pretty significant speedups, quickly capping out at peak memory bandwidth:
+
+![Overall pinned memory initialization performance improvements.](images/pinned-pool-results.png)
+
+Closing thought: is the CUDA driver "wrong" to forgo these performance improvements? Probably not — most people do not want CUDA APIs to implicitly spawn a thread pool behind the scenes, especially given the subtleties (e.g. NUMA). But if you have a thread pool on hand, this pattern of pulling code out of the CUDA driver and into application code for more concurrency control can be a good idea for performance.
 
 [^pinned-vs-page-locked]: There is a related notion called 'page-locked' (see [mlock](https://man7.org/linux/man-pages/man2/mlock.2.html)), where the OS guarantees that the page is resident in a page frame, but can still move the page around. If your page is page-locked but not pinned, you might still pay for a '[soft page fault](https://lwn.net/Articles/600502/)', where a page that was migrated elsewhere in memory must be found and remembered. Pinning is a stronger notion where the page is actually fixed in place. The [CUDA docs](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/understanding-memory.html#page-locked-host-memory) use 'page-locked' and 'pinned' interchangeably; for our purposes, they really mean 'pinned'.
-
-[^transfer-performance]: Mark Harris has a great [blog](https://developer.nvidia.com/blog/how-optimize-data-transfers-cuda-cc/) on the performance analysis of data transfers.
 
 [^iommu]: In some cases an [IOMMU](https://en.wikipedia.org/wiki/Input%E2%80%93output_memory_management_unit), a separate component living on the chipset, interposes between the DMA engine and host memory, mapping device-visible virtual addresses (called IOVAs) to physical addresses on the host. Regardless, the DMA still needs stable physical host addresses underneath that mapping.
 
 [^driver-thread]: More specifically, CUDA driver code (`libcudart.so`) typically runs inline on the calling thread.
 
-[^profiling-setup]: Profiled with [nsys]("https://developer.nvidia.com/nsight-systems"). I implemented foo() and bar() as busy loops lasting ~50ms and ~12ms respectively, and ran this on a 256MB buffer. I added [NVTX ranges](https://archive.docs.nvidia.com/nsight-visual-studio-edition/2020.1/nvtx/index.html) around the calls to bar().
+[^profiling-setup]: Profiled with [nsys](https://developer.nvidia.com/nsight-systems). I implemented foo() and bar() as busy loops lasting ~50ms and ~12ms respectively, and ran this on a 256MB buffer. I added [NVTX ranges](https://archive.docs.nvidia.com/nsight-visual-studio-edition/2020.1/nvtx/index.html) around the calls to bar().
 
 [^staging-pipeline]: One might wonder why `bar()` has to wait for the *entire* memcpy: can't it run once the thread is done copying to pinned memory, and at least overlap with the DMA from pinned to device? Internally, `HtoD` isn't actually *one* pinned copy followed by *one* DMA: it is done in chunks, using two buffers. This enables pipelining, where the calling thread fills one buffer and the DMA engine drains the other (see Nicholas Wilt's [CUDA handbook](https://www.cudahandbook.com/book/ch6/asynchronous-memcpy) for a visual). Hence `bar()` must wait until the calling thread has staged the very last chunk.
 
@@ -294,4 +394,6 @@ cudaHostRegister(allocation, bytes, cudaHostRegisterDefault)
 
 [^cuda-caveat]: This is a best-effort explanation, since the CUDA user mode driver is not open source.
 
-[^page-fault-latency]: Based on my local benchmarks.
+[^numa]: Note that this requires some thought on multi-NUMA machines. If the threads run on different NUMA nodes, you might end up with pinned memory scattered across NUMA nodes. This requires some care in the application to make sure the GPU devices on a NUMA node access the memory on that node; otherwise, you might get poor performance.
+
+[^mmap-lock]: Contention caused by the coarse `mmap_lock` is not a new discovery. It is extensively documented in, e.g., ["The ongoing search for mmap_lock scalability"](https://lwn.net/Articles/893906/). Newer versions of Linux (6.4+) actually improve upon this using finer-grained per-VMA locks, e.g., see ["Concurrent page-fault handling with per-VMA locks"](https://lwn.net/Articles/906852/).

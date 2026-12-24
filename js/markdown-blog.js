@@ -637,11 +637,13 @@
     }
 
     function generateTOC(contentEl) {
-        const headings = contentEl.querySelectorAll('h1, h2, h3, h4');
+        const headings = Array.from(contentEl.querySelectorAll('h1, h2, h3, h4'));
+        if (headings.length < 3) return null;
 
         const usedIds = new Set();
+        const levels = headings.map(h => parseInt(h.tagName.slice(1), 10));
+        const minLevel = Math.min(...levels);
         const items = [];
-        const triggerLines = [];
 
         headings.forEach((h, i) => {
             let id = slugify(h.textContent);
@@ -654,17 +656,20 @@
             usedIds.add(id);
             h.id = id;
 
-            const level = h.tagName.toLowerCase();
-            items.push(`<li class="toc-${level}"><a href="#${id}">${h.textContent}</a></li>`);
-            triggerLines.push(`<span class="toc-line toc-line-${level}" data-idx="${i}"></span>`);
+            const depth = Math.min(levels[i] - minLevel, 3);
+            items.push(`<li class="toc-depth-${depth}"><a href="#${id}">${h.textContent}</a></li>`);
         });
 
-        if (headings.length < 3) return null;
-
         return `<div class="toc-wrapper">
-            <button class="toc-trigger" type="button" aria-label="Open table of contents" aria-expanded="false">${triggerLines.join('')}</button>
-            <nav class="toc-panel">
-                <div class="toc-title">Contents</div>
+            <button class="toc-trigger" type="button" aria-label="Show table of contents" aria-expanded="false" aria-controls="post-toc-panel">
+                <span class="toc-trigger-icon" aria-hidden="true"></span>
+                <span class="toc-trigger-label">Contents</span>
+            </button>
+            <nav class="toc-panel" id="post-toc-panel" aria-label="Table of contents">
+                <div class="toc-header">
+                    <span class="toc-title">Contents</span>
+                    <button class="toc-close" type="button" aria-label="Hide table of contents" title="Hide table of contents">×</button>
+                </div>
                 <ul>${items.join('')}</ul>
             </nav>
         </div>`;
@@ -676,55 +681,44 @@
 
         const panel = tocWrapper.querySelector('.toc-panel');
         const trigger = tocWrapper.querySelector('.toc-trigger');
+        const closeBtn = tocWrapper.querySelector('.toc-close');
         const contentEl = wrapper.querySelector('.post-content');
-        const supportsHover = window.matchMedia('(hover: hover) and (pointer: fine)').matches;
-        let hideTimer = null;
+        const wideQuery = window.matchMedia('(min-width: 1320px)');
+        const STORAGE_KEY = 'toc-visible';
 
-        function show() {
-            clearTimeout(hideTimer);
-            tocWrapper.classList.add('active');
-            trigger.setAttribute('aria-expanded', 'true');
-            trigger.setAttribute('aria-label', 'Close table of contents');
+        function setOpen(open, persist = false) {
+            tocWrapper.classList.toggle('active', open);
+            trigger.setAttribute('aria-expanded', String(open));
+            trigger.setAttribute('aria-label', open ? 'Hide table of contents' : 'Show table of contents');
+            if (persist && wideQuery.matches) {
+                try { localStorage.setItem(STORAGE_KEY, String(open)); } catch (_) {}
+            }
         }
 
-        function hide() {
-            clearTimeout(hideTimer);
-            tocWrapper.classList.remove('active');
-            trigger.setAttribute('aria-expanded', 'false');
-            trigger.setAttribute('aria-label', 'Open table of contents');
+        // Default to shown on wide screens (respecting saved preference), hidden on narrow overlays
+        let savedPref = null;
+        try { savedPref = localStorage.getItem(STORAGE_KEY); } catch (_) {}
+        const initialOpen = wideQuery.matches ? savedPref !== 'false' : false;
+        setOpen(initialOpen, false);
+
+        function handleTriggerClick() {
+            setOpen(!tocWrapper.classList.contains('active'), true);
         }
 
-        function scheduleHide() {
-            hideTimer = setTimeout(hide, 200);
-        }
-
-        function toggle() {
-            if (tocWrapper.classList.contains('active')) hide();
-            else show();
-        }
-
-        function handleTriggerClick(event) {
-            if (supportsHover && event.detail > 0) show();
-            else toggle();
-        }
-
-        function handleDocumentClick(event) {
-            if (!tocWrapper.contains(event.target)) hide();
+        function handleCloseClick() {
+            setOpen(false, true);
+            trigger.focus();
         }
 
         function handleKeydown(event) {
             if (event.key === 'Escape' && tocWrapper.classList.contains('active')) {
-                hide();
+                setOpen(false, true);
                 trigger.focus();
             }
         }
 
-        if (supportsHover) {
-            tocWrapper.addEventListener('mouseenter', show);
-            tocWrapper.addEventListener('mouseleave', scheduleHide);
-        }
         trigger.addEventListener('click', handleTriggerClick);
-        document.addEventListener('click', handleDocumentClick);
+        closeBtn.addEventListener('click', handleCloseClick);
         document.addEventListener('keydown', handleKeydown);
 
         panel.querySelectorAll('a').forEach(link => {
@@ -738,36 +732,57 @@
             });
         });
 
-        const headings = contentEl.querySelectorAll('h1[id], h2[id], h3[id], h4[id]');
-        const tocLinks = panel.querySelectorAll('a');
-        const triggerLines = tocWrapper.querySelectorAll('.toc-line');
-        const linkByHref = new Map();
-        tocLinks.forEach((a, i) => linkByHref.set(a.getAttribute('href').slice(1), { link: a, idx: i }));
+        const headings = Array.from(contentEl.querySelectorAll('h1[id], h2[id], h3[id], h4[id]'));
+        const tocLinks = Array.from(panel.querySelectorAll('a'));
+        const linkById = new Map();
+        tocLinks.forEach(a => linkById.set(a.getAttribute('href').slice(1), a));
 
-        const observer = new IntersectionObserver((entries) => {
-            entries.forEach(entry => {
-                if (entry.isIntersecting) {
-                    tocLinks.forEach(a => a.classList.remove('active'));
-                    triggerLines.forEach(l => l.classList.remove('active'));
-                    const match = linkByHref.get(entry.target.id);
-                    if (match) {
-                        match.link.classList.add('active');
-                        if (triggerLines[match.idx]) triggerLines[match.idx].classList.add('active');
+        let activeId = null;
+        function updateActiveHeading() {
+            if (!headings.length) return;
+            let current = headings[0];
+            for (const h of headings) {
+                if (h.getBoundingClientRect().top <= 120) {
+                    current = h;
+                } else {
+                    break;
+                }
+            }
+            if (current.id === activeId) return;
+            activeId = current.id;
+            tocLinks.forEach(a => a.classList.remove('active'));
+            const match = linkById.get(activeId);
+            if (match) {
+                match.classList.add('active');
+                if (panel.scrollHeight > panel.clientHeight) {
+                    const linkTop = match.offsetTop;
+                    const linkBottom = linkTop + match.offsetHeight;
+                    if (linkTop < panel.scrollTop) {
+                        panel.scrollTop = Math.max(0, linkTop - 24);
+                    } else if (linkBottom > panel.scrollTop + panel.clientHeight) {
+                        panel.scrollTop = linkBottom - panel.clientHeight + 24;
                     }
                 }
-            });
-        }, { rootMargin: '0px 0px -70% 0px', threshold: 0 });
+            }
+        }
 
-        headings.forEach(h => observer.observe(h));
+        let scrollTick = false;
+        function handleScroll() {
+            if (scrollTick) return;
+            scrollTick = true;
+            requestAnimationFrame(() => {
+                scrollTick = false;
+                updateActiveHeading();
+            });
+        }
+
+        window.addEventListener('scroll', handleScroll, { passive: true });
+        updateActiveHeading();
 
         return () => {
-            observer.disconnect();
-            if (supportsHover) {
-                tocWrapper.removeEventListener('mouseenter', show);
-                tocWrapper.removeEventListener('mouseleave', scheduleHide);
-            }
+            window.removeEventListener('scroll', handleScroll);
             trigger.removeEventListener('click', handleTriggerClick);
-            document.removeEventListener('click', handleDocumentClick);
+            closeBtn.removeEventListener('click', handleCloseClick);
             document.removeEventListener('keydown', handleKeydown);
         };
     }
