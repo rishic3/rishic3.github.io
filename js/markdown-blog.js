@@ -672,6 +672,10 @@
                 </div>
                 <ul>${items.join('')}</ul>
             </nav>
+            <button class="toc-top" type="button" aria-label="Back to top">
+                <span class="back-to-top-arrow" aria-hidden="true">↑</span>
+                <span>Top</span>
+            </button>
         </div>`;
     }
 
@@ -682,9 +686,12 @@
         const panel = tocWrapper.querySelector('.toc-panel');
         const trigger = tocWrapper.querySelector('.toc-trigger');
         const closeBtn = tocWrapper.querySelector('.toc-close');
+        const topBtn = tocWrapper.querySelector('.toc-top');
         const contentEl = wrapper.querySelector('.post-content');
         const wideQuery = window.matchMedia('(min-width: 1320px)');
         const STORAGE_KEY = 'toc-visible';
+
+        document.body.classList.add('has-toc');
 
         function setOpen(open, persist = false) {
             tocWrapper.classList.toggle('active', open);
@@ -710,6 +717,10 @@
             trigger.focus();
         }
 
+        function handleTopClick() {
+            smoothScrollTo(0);
+        }
+
         function handleKeydown(event) {
             if (event.key === 'Escape' && tocWrapper.classList.contains('active')) {
                 setOpen(false, true);
@@ -719,6 +730,7 @@
 
         trigger.addEventListener('click', handleTriggerClick);
         closeBtn.addEventListener('click', handleCloseClick);
+        topBtn.addEventListener('click', handleTopClick);
         document.addEventListener('keydown', handleKeydown);
 
         panel.querySelectorAll('a').forEach(link => {
@@ -739,6 +751,7 @@
 
         let activeId = null;
         function updateActiveHeading() {
+            topBtn.classList.toggle('visible', window.scrollY > 300);
             if (!headings.length) return;
             let current = headings[0];
             for (const h of headings) {
@@ -780,9 +793,11 @@
         updateActiveHeading();
 
         return () => {
+            document.body.classList.remove('has-toc');
             window.removeEventListener('scroll', handleScroll);
             trigger.removeEventListener('click', handleTriggerClick);
             closeBtn.removeEventListener('click', handleCloseClick);
+            topBtn.removeEventListener('click', handleTopClick);
             document.removeEventListener('keydown', handleKeydown);
         };
     }

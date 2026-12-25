@@ -1266,8 +1266,8 @@ img {
 /* --- Back to Top --- */
 .back-to-top {
     position: fixed;
-    bottom: 2rem;
-    left: calc(50% + var(--content-width) / 2 + 1.5rem);
+    top: 6.5rem;
+    right: 2rem;
     display: inline-flex;
     align-items: center;
     gap: 0.4rem;
@@ -1285,6 +1285,12 @@ img {
     visibility: hidden;
     transition: color var(--transition), opacity var(--transition), visibility var(--transition);
     z-index: 100;
+}
+
+@media (min-width: 1320px) {
+    body.has-toc .back-to-top {
+        display: none;
+    }
 }
 
 .back-to-top-arrow {
@@ -1328,10 +1334,16 @@ img {
 /* --- Table of Contents (toggleable, persistent) --- */
 .toc-wrapper {
     position: fixed;
-    left: calc(50% + var(--content-width) / 2 + 1.5rem);
+    right: 2rem;
     top: 6.5rem;
-    width: min(230px, calc((100vw - var(--content-width)) / 2 - 2.5rem));
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
     z-index: 50;
+}
+
+.toc-wrapper.active {
+    align-items: flex-start;
 }
 
 .toc-trigger {
@@ -1379,13 +1391,53 @@ img {
 
 .toc-panel {
     display: none;
-    max-height: calc(100vh - 12rem);
+    width: min(230px, calc((100vw - var(--content-width)) / 2 - 3rem));
+    max-height: calc(100vh - 11rem);
     overflow-y: auto;
     padding-right: 0.25rem;
 }
 
 .toc-wrapper.active .toc-panel {
     display: block;
+}
+
+.toc-top {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    margin-top: 0.75rem;
+    padding: 0.25rem 0;
+    font-family: inherit;
+    font-size: 0.6875rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-tertiary);
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    opacity: 0;
+    visibility: hidden;
+    transition: color var(--transition), opacity var(--transition), visibility var(--transition);
+}
+
+.toc-wrapper.active .toc-top {
+    margin-top: 1rem;
+}
+
+.toc-top.visible {
+    opacity: 1;
+    visibility: visible;
+}
+
+.toc-top:hover {
+    color: var(--text-primary);
+}
+
+.toc-top:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+    border-radius: var(--radius-sm);
 }
 
 .toc-header {
@@ -1467,8 +1519,8 @@ img {
 
 @media (max-width: 1319px) {
     .back-to-top {
-        left: auto;
-        right: 2rem;
+        top: auto;
+        bottom: 2rem;
         justify-content: center;
         width: 36px;
         height: 36px;
@@ -1488,11 +1540,17 @@ img {
     }
 
     .toc-wrapper {
-        left: auto;
-        right: 2rem;
         top: auto;
         bottom: 4.5rem;
-        width: auto;
+    }
+
+    .toc-wrapper,
+    .toc-wrapper.active {
+        align-items: flex-end;
+    }
+
+    .toc-top {
+        display: none;
     }
 
     .toc-trigger {
