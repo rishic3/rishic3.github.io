@@ -309,19 +309,19 @@ The diagram above is actually an idealized case — the main thread swoops in an
 
 When a writer (main thread) arrives while readers are holding the lock, it goes to sleep in a wait queue. Any *additional* readers arriving while the lock is held get queued behind it. Eventually, the active readers finish, and the last one wakes up the main thread.
 
-However, waking a sleeping thread takes time to switch it back onto the CPU. Normally, forcing all other threads to sit idle during this wakeup would waste throughput. So the very smart Linux developers added [**optimistic lock stealing for readers**](https://elixir.bootlin.com/linux/v6.1.175/source/kernel/locking/rwsem.c#L1020-L1039). When the active reader count drops to zero (the lock is free), an already-running thread can grab the lock immediately instead of waiting for the sleeping main thread to wake up.
+However, waking a sleeping thread takes time to switch it back onto the CPU. Normally, forcing all other threads to sit idle during this wakeup would waste throughput. So the very smart Linux developers added [**optimistic lock stealing for readers**](https://elixir.bootlin.com/linux/v6.1.175/source/kernel/locking/rwsem.c#L1020-L1039). When the active reader count drops to zero (the lock is free), an already-running thread can grab the lock *immediately* instead of waiting for the sleeping main thread to wake up.
 
 In our case, the last worker to finish a fault is already running on a CPU, and easily beats the main thread to the lock and steals it back. Worse still, since the main thread is at the front of the wait queue, all the other reader threads are stuck sleeping behind main; the parallelism collapses to a single thread, stealing the lock over and over.
 
-Fortunately, although lock stealing is great for throughput, the very smart Linux developers also added a fairness mechanism, called a "handoff protocol". Linux gives the sleeping writer a [timeout](https://elixir.bootlin.com/linux/v6.1.175/source/kernel/locking/rwsem.c#L357-L362) (set to ~4 ms). Once the main thread has waited that long without getting the lock, it flips a [handoff flag](https://elixir.bootlin.com/linux/v6.1.175/source/kernel/locking/rwsem.c#L644) that disables lock stealing. The lock-holding worker can't steal the lock any more, and the main thread can finally take the lock and spawn the next thread.
+Fortunately, the very smart Linux developers also added a fairness mechanism, called a handoff. Linux gives the sleeping writer a [timeout](https://elixir.bootlin.com/linux/v6.1.175/source/kernel/locking/rwsem.c#L357-L362) (set to ~4 ms). Once the main thread has waited that long without getting the lock, it flips a [handoff flag](https://elixir.bootlin.com/linux/v6.1.175/source/kernel/locking/rwsem.c#L644) that disables lock stealing. Under this flag, the lock-holding worker can't steal the lock anymore, and the main thread can finally take the lock and spawn the next thread.
 
-So the real bubble looks like this. The reader thread keeps stealing the lock and faulting pages until the handoff point, after which the main thread can launch the next thread, and the cycle repeats:
+So the timeline looks more like this. The reader thread keeps stealing the lock and faulting pages until the handoff point, after which the main thread can launch the next thread, and the cycle repeats.
 
 ![The pre-touch loop bubble with reader lock stealing.](images/mmap-lock-bubble-stealing.png)
 
 #### Adding a Gate
 
-The fix for this is quite simple. All we do is ensure the main thread has launched all threads before starting the pre-touch loop, using a condition variable:
+The fix for this is quite simple. All we need to do is ensure the main thread has launched all threads before starting the pre-touch loop, using a condition variable:
 
 ```diff
   std::vector<std::thread> workers;
@@ -361,12 +361,12 @@ This is reflected if we rerun our benchmarks:
 ![Initialization time as a function of threads, with the bubble fixed.](images/huge-page-ungated-vs-gated.png)
 {caption: Parallel initialization time as a function of threads, for 16 GB of pinned memory, before and after the fix.}
 
-We eliminated the regression at higher huge-page thread counts, and now we have a flat line. Is the flat line at ~1.55s "correct" for 16GB of pinned memory?
+We eliminated the regression at higher huge-page thread counts, and now we have a flat line.
 
-This number actually checks out with some more napkin math:
+But is the flat line at ~1.55s "correct" for 16GB of pinned memory? This number actually checks out with some more napkin math:
 
-- From [benchmarks](https://github.com/NVIDIA/cudf/pull/23457#discussion_r3716116898), `cudaHostRegister` takes around ~0.30s, leaving 1.25s for the page-faulting phase.
-- Zeroing 16GB of RAM is bandwidth bound: `16GB / 1.25 s = 12.8 GB/s`. This is tapping out the peak write memory bandwidth of the vCPU slice of the g6.4xlarge that we are running on.
+- From [benchmarks](https://github.com/NVIDIA/cudf/pull/23457#discussion_r3716116898), `cudaHostRegister` on 16GB takes around ~0.30s, leaving ~1.25s for the page-faulting phase.
+- Zeroing 16GB of RAM is bandwidth bound: `16GB / 1.25 s = 12.8 GB/s`. This is roughly tapping out peak write memory bandwidth of the vCPU slice of the g6.4xlarge that we are running on[^g6-mem-bandwidth].
 
 Huge pages hit the peak bandwidth much earlier than using base pages, but both converge to the same ~1.55s floor at 16 threads.
 
@@ -397,3 +397,5 @@ Closing thought: is the CUDA driver "wrong" to forgo these performance improveme
 [^numa]: Note that this requires some thought on multi-NUMA machines. If the threads run on different NUMA nodes, you might end up with pinned memory scattered across NUMA nodes. This requires some care in the application to make sure the GPU devices on a NUMA node access the memory on that node; otherwise, you might get poor performance.
 
 [^mmap-lock]: Contention caused by the coarse `mmap_lock` is not a new discovery. It is extensively documented in, e.g., ["The ongoing search for mmap_lock scalability"](https://lwn.net/Articles/893906/). Newer versions of Linux (6.4+) actually improve upon this using finer-grained per-VMA locks, e.g., see ["Concurrent page-fault handling with per-VMA locks"](https://lwn.net/Articles/906852/).
+
+[^g6-mem-bandwidth] This is very hand-wavey, but: a full [g6.48xlarge](https://docs.aws.amazon.com/ec2/latest/instancetypes/ac.html) has 192 vCPUs across 2 AMD EPYC 7R13 sockets, putting it at ~410 GB/s peak bandwidth. g6.4xlarge is 1/12th as beefy, so it sits around ~34 GB/s bandwidth. On AMD EPYC the peak write bandwidth per die is roughly half the read bandwidth, so we're looking at 17 GB/s peak write bandwidth. That isn't ~12.8 GB/s, but if we assume we're hitting ~80% of the theoretical peak because of ye olde overheads, then we're right in the ballpark.
