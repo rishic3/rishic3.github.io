@@ -39,8 +39,8 @@
                     </p>
                 </div>
 
-                <section class="recent" aria-labelledby="recent-heading">
-                    <h2 id="recent-heading" class="recent-heading">Here is some of my recent public work:</h2>
+                <section class="recent" aria-labelledby="recent-work-heading">
+                    <h2 id="recent-work-heading" class="recent-heading">Recent Public Work</h2>
                     <ul class="recent-list">
                         <li class="recent-item">
                             <span class="recent-date">Jun 2026</span>
@@ -79,6 +79,11 @@
                     </ul>
                 </section>
 
+                <section class="recent" id="recent-writing" aria-labelledby="recent-writing-heading" hidden>
+                    <h2 id="recent-writing-heading" class="recent-heading">Recent Blog Posts</h2>
+                    <ul class="recent-list" id="recent-writing-list"></ul>
+                </section>
+
                 <div class="about-body">
                     <p>I currently live in the bay area:</p>
                 </div>
@@ -98,5 +103,52 @@
             </a>
         </footer>
     </div>
+
+    <script src="js/markdown-blog.js"></script>
+    <script>
+        document.addEventListener('DOMContentLoaded', async () => {
+            const section = document.getElementById('recent-writing');
+            const list = document.getElementById('recent-writing-list');
+            const allPosts = await Blog.fetchAllPosts(Blog.WRITING_PATHS);
+            const blogs = allPosts
+                .filter(post => String(post.meta.type || '').toLowerCase() !== 'note')
+                .slice(0, 3);
+
+            if (!blogs.length) return;
+
+            blogs.forEach(post => {
+                const slug = post.path.split('/').pop().replace('.md', '');
+                const li = document.createElement('li');
+                li.className = 'recent-item';
+
+                const date = document.createElement('span');
+                date.className = 'recent-date';
+                date.textContent = Blog.formatShortDate(post.meta.date);
+
+                const title = document.createElement('span');
+                title.className = 'recent-title';
+                const link = document.createElement('a');
+                link.href = `writing.html#/post/${slug}`;
+                link.textContent = post.meta.title || 'Untitled';
+                title.appendChild(link);
+
+                li.append(date, title);
+
+                if (post.meta.description) {
+                    const meta = document.createElement('span');
+                    meta.className = 'recent-meta';
+                    const desc = document.createElement('span');
+                    desc.className = 'recent-description';
+                    desc.textContent = post.meta.description;
+                    meta.appendChild(desc);
+                    li.appendChild(meta);
+                }
+
+                list.appendChild(li);
+            });
+
+            section.hidden = false;
+        });
+    </script>
 </body>
 </html>

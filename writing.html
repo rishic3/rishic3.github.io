@@ -53,7 +53,7 @@
 
                 <section class="writing-section">
                     <h2 class="writing-section-title">Blog</h2>
-                    <p class="writing-section-subtitle">Distilled thoughts.</p>
+                    <p class="writing-section-subtitle">Explainers, essays, thoughts, etc.</p>
                     <ul class="post-list" id="posts-list">
                         <li class="loading">Loading posts...</li>
                     </ul>
@@ -61,7 +61,7 @@
 
                 <section class="writing-section">
                     <h2 class="writing-section-title">Notes</h2>
-                    <p class="writing-section-subtitle">Raw technical notes.</p>
+                    <p class="writing-section-subtitle">Personal notes on various technical subjects.</p>
                     <ul class="post-list" id="notes-list">
                         <li class="loading">Loading notes...</li>
                     </ul>
@@ -90,15 +90,7 @@
     <script src="js/markdown-blog.js"></script>
     <script src="js/back-to-top.js"></script>
     <script>
-        const WRITING_PATHS = [
-            'notes/technical/memory-virtualization/memory-virtualization.md',
-            'notes/technical/torch-compile/torch-compile.md',
-            'notes/technical/gbdt/gbdt.md',
-            'notes/technical/svd/svd.md',
-            'notes/technical/umap/umap.md',
-            'notes/technical/deep-rl/deep-rl.md',
-            'notes/technical/pinned-pool/pinned-pool.md'
-        ];
+        const WRITING_PATHS = Blog.WRITING_PATHS;
 
         let postsCache = null;
         let activeLabel = '';

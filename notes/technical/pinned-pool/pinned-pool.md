@@ -376,7 +376,7 @@ Putting the two optimizations together, with care to avoid `mmap_lock` contentio
 
 ![Overall pinned memory initialization performance improvements.](images/pinned-pool-results.png)
 
-Closing thought: is the CUDA driver "wrong" to forgo these performance improvements? Probably not — most people do not want CUDA APIs to implicitly spawn a thread pool behind the scenes, especially given the subtleties (e.g. NUMA). But if you have a thread pool on hand, this pattern of pulling code out of the CUDA driver and into your application for more concurrency control can be a good idea for performance.
+Closing thought: is the CUDA driver "wrong" to forgo these performance improvements? Probably not — most people do not want CUDA APIs to implicitly spawn a thread pool behind the scenes, especially given the subtleties (e.g. NUMA). But if you have a thread pool on hand, this pattern of pulling code out of the CUDA driver and into your application for more concurrency control can improve performance.
 
 [^pinned-vs-page-locked]: There is a related notion called 'page-locked' (see [mlock](https://man7.org/linux/man-pages/man2/mlock.2.html)), where the OS guarantees that the page is resident in a page frame, but can still move the page around. If your page is page-locked but not pinned, you might still pay for a '[soft page fault](https://lwn.net/Articles/600502/)', where a page that was migrated elsewhere in memory must be found and remembered. Pinning is a stronger notion where the page is actually fixed in place. The [CUDA docs](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/understanding-memory.html#page-locked-host-memory) use 'page-locked' and 'pinned' interchangeably; for our purposes, they really mean 'pinned'.
 

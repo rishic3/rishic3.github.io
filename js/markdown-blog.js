@@ -940,7 +940,18 @@
     /* ------------------------------------------------
        Public API
        ------------------------------------------------ */
+    const WRITING_PATHS = [
+        'notes/technical/memory-virtualization/memory-virtualization.md',
+        'notes/technical/torch-compile/torch-compile.md',
+        'notes/technical/gbdt/gbdt.md',
+        'notes/technical/svd/svd.md',
+        'notes/technical/umap/umap.md',
+        'notes/technical/deep-rl/deep-rl.md',
+        'notes/technical/pinned-pool/pinned-pool.md'
+    ];
+
     window.Blog = {
+        WRITING_PATHS,
         parseFrontmatter,
         fixRelativeImages,
         renderMarkdown,
@@ -979,7 +990,14 @@
         formatDate(dateStr) {
             if (!dateStr) return '';
             return new Date(dateStr).toLocaleDateString('en-US', {
-                year: 'numeric', month: 'long', day: 'numeric'
+                year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC'
+            });
+        },
+
+        formatShortDate(dateStr) {
+            if (!dateStr) return '';
+            return new Date(dateStr).toLocaleDateString('en-US', {
+                year: 'numeric', month: 'short', timeZone: 'UTC'
             });
         }
     };
